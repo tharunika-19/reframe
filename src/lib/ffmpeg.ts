@@ -1,14 +1,83 @@
-import { EditRecipe, ExportResult, BackgroundMusicOptions, ImageOverlayOptions } from "./types";
-import { getPresetById } from "./presets";
-import { buildTextFilter } from "./text-overlay";
+import { EditRecipe, ExportResult, BackgroundMusicOptions, ImageOverlayOptions, MAX_FILE_SIZE, type OutputFormat } from "./types";
+import { trackTiming } from "./telemetry";
+import { startEngineLoad, type StallReason } from "./exportTelemetry";
+import { expectedOutputSeconds, isUsableDuration, type EngineMode } from "./ffmpegArgs";
+import { resolveDuration } from "./mediaDuration";
 
-export class FFmpegLoadError extends Error {}
+// The command line itself is built in ffmpegArgs.ts and run by the worker.
+export { buildVideoFilter, buildAudioFilter } from "./ffmpegArgs";
+
+export class FFmpegLoadError extends Error {
+  name = "FFmpegLoadError";
+  /** Set when the worker script itself failed, for telemetry classification. */
+  constructor(message: string, readonly source?: "worker_script") {
+    super(message);
+  }
+}
+
+/**
+ * Why the watchdog gave up on an export:
+ *   - no_activity: the engine went silent (the multi-threaded deadlock);
+ *   - no_progress: FFmpeg kept logging but encoded nothing new;
+ *   - overrun: it encoded well past the length the export should have.
+ */
+export type { StallReason };
+
+const STALL_MESSAGES: Record<StallReason, string> = {
+  no_activity: "The export stopped responding.",
+  no_progress: "The export stopped making progress.",
+  overrun: "The export kept running past the end of the video.",
+};
+
+/** The watchdog stopped an export that wasn't going to finish. */
+export class ExportStalledError extends Error {
+  name = "ExportStalledError";
+  constructor(
+    readonly mode: EngineMode,
+    readonly reason: StallReason = "no_activity"
+  ) {
+    super(
+      `${STALL_MESSAGES[reason]} ` +
+        (mode === "multi"
+          ? "Press Retry export to try again with the single-threaded engine, which is slower but more reliable."
+          : "Press Retry export to try again, or try a shorter clip or a lower resolution.")
+    );
+  }
+}
+
+/**
+ * FFmpeg prints a stats line about every 0.5 s while encoding and the worker
+ * forwards a heartbeat at most every 2 s, so a minute of silence means the
+ * run is wedged (the multi-threaded core's thread-pool deadlock looked
+ * exactly like this: stuck at 0% forever). Fail instead of spinning.
+ */
+export const STALL_TIMEOUT_MS = 60_000;
+
+/**
+ * FFmpeg can keep printing log lines while encoding nothing (for example a
+ * filter that never gets input). Two minutes without a new encoded second
+ * means it won't finish. Long enough for the slowest legitimate gap: the GIF
+ * palette pass and muxing a large file at the end.
+ */
+export const NO_PROGRESS_TIMEOUT_MS = 120_000;
+
+/** How far past the expected length encoding may run before it's an overrun. */
+export function overrunLimitSeconds(expectedSeconds: number): number {
+  return expectedSeconds * 1.25 + 15;
+}
 
 
+/**
+ * A file for the worker. `blob` is the user's File itself: it crosses to the
+ * worker by reference and the worker reads it, so the page never holds a
+ * copy of the bytes (a 300 MB read on the page caused multi-second GC pauses).
+ * `data` (raw bytes) is still accepted.
+ */
 type SerializedFile = {
   name: string;
   type: string;
-  data: ArrayBuffer;
+  blob?: Blob;
+  data?: ArrayBuffer;
 };
 
 type WorkerExportRequest = {
@@ -23,27 +92,65 @@ type WorkerExportRequest = {
   overlayOptions?: ImageOverlayOptions;
 };
 
-type WorkerLoadResponse = { type: "ready" };
-type WorkerProgressResponse = { type: "progress"; percent: number };
+type WorkerJoinRequest = {
+  type: "join";
+  id: string;
+  clips: { file: File; duration: number }[];
+  width: number;
+  height: number;
+};
+
+type WorkerLoadResponse = { type: "ready"; mode: EngineMode };
+type WorkerHeartbeatResponse = { type: "heartbeat" };
+type WorkerProgressResponse = { type: "progress"; percent: number; outputSeconds?: number };
 type WorkerResultResponse = {
   type: "result";
   id: string;
-  data: ArrayBuffer;
+  /** The output, already wrapped by the worker (current workers). */
+  blob?: Blob;
+  /** The output as raw bytes (older workers and tests). */
+  data?: ArrayBuffer;
   mimeType: string;
   size: number;
   width: number;
   height: number;
-  format: "mp4" | "webm" | "mkv" | "gif";
+  format: OutputFormat;
 };
 type WorkerErrorResponse = { type: "error"; id?: string; message: string };
 type WorkerCancelledResponse = { type: "cancelled"; id?: string };
 
+type WorkerFramesResponse =
+  | { type: "frame"; id: string; index: number; time: number; blob: Blob }
+  | { type: "frames-done"; id: string; skipped: number }
+  | { type: "frames-error"; id: string; message: string }
+  | { type: "frames-cancelled"; id: string };
+
 type WorkerResponse =
   | WorkerLoadResponse
+  | WorkerHeartbeatResponse
   | WorkerProgressResponse
   | WorkerResultResponse
   | WorkerErrorResponse
-  | WorkerCancelledResponse;
+  | WorkerCancelledResponse
+  | WorkerFramesResponse;
+
+/** A timeline frame from FFmpeg: a small JPEG for `time` seconds. */
+export interface TimelineFrame {
+  index: number;
+  time: number;
+  blob: Blob;
+}
+
+/** The worker is exporting (or making frames); ask again later. */
+export class EngineBusyError extends Error {
+  name = "EngineBusyError";
+}
+
+/** Frame jobs waiting on the worker, by id. */
+const pendingFrames = new Map<
+  string,
+  { onFrame: (frame: TimelineFrame) => void; resolve: (skipped: number) => void; reject: (reason: unknown) => void }
+>();
 
 let ffmpegWorker: Worker | null = null;
 let workerReady: Promise<void> | null = null;
@@ -55,6 +162,20 @@ let pendingExport: {
   reject: (reason: unknown) => void;
 } | null = null;
 let pendingProgress: ((percent: number) => void) | null = null;
+/**
+ * Called on any sign of life from the worker during an export, with the
+ * encoded output time when the worker reports it.
+ */
+let pendingActivity: ((outputSeconds?: number) => void) | null = null;
+/** The core the current worker loaded, once it is ready. */
+let engineMode: EngineMode | null = null;
+/**
+ * Set after a multi-threaded export stalls: later workers in this page
+ * session load the single-threaded core even though the page is isolated.
+ */
+let preferSingleThread = false;
+/** Telemetry for the load in progress, if any. */
+let engineLoad: ReturnType<typeof startEngineLoad> | null = null;
 
 function createWorker(): Worker {
   if (typeof window === "undefined") {
@@ -67,7 +188,9 @@ function createWorker(): Worker {
   ffmpegWorker.onmessage = handleWorkerMessage;
   ffmpegWorker.onerror = (event) => {
     const message = event.message || "FFmpeg worker error";
-    const error = new FFmpegLoadError(message);
+    const error = new FFmpegLoadError(message, "worker_script");
+    if (workerReadyReject) engineLoad?.failed(error);
+    engineLoad = null;
     workerReadyReject?.(error);
     pendingExport?.reject(error);
     resetWorker();
@@ -81,19 +204,60 @@ function createWorker(): Worker {
   return ffmpegWorker;
 }
 
+/**
+ * Wraps a progress callback so it only fires when the rounded percentage
+ * changes. FFmpeg reports progress per encoded frame; forwarding every event
+ * re-rendered the editor hundreds of times per export for no visible change.
+ */
+export function dedupeProgress(onProgress?: (percent: number) => void) {
+  if (!onProgress) return undefined;
+  let last = -1;
+  return (percent: number) => {
+    const rounded = Math.max(0, Math.min(100, Math.round(percent)));
+    if (rounded === last) return;
+    last = rounded;
+    onProgress(rounded);
+  };
+}
+
 function resetWorker() {
+  // A load that never finished was abandoned (cancelled), not failed.
+  engineLoad?.abandoned();
+  engineLoad = null;
+  ffmpegWorker?.terminate();
   ffmpegWorker = null;
+  engineMode = null;
+  pendingActivity = null;
   workerReady = null;
   workerReadyResolve = null;
   workerReadyReject = null;
   pendingExport = null;
   pendingProgress = null;
+  for (const job of pendingFrames.values()) job.reject(new DOMException("Engine restarted", "AbortError"));
+  pendingFrames.clear();
 }
 
 function handleWorkerMessage(event: MessageEvent<WorkerResponse>) {
   const data = event.data;
 
+  if (data.type === "frame" || data.type === "frames-done" || data.type === "frames-error" || data.type === "frames-cancelled") {
+    const job = pendingFrames.get(data.id);
+    if (!job) return;
+    if (data.type === "frame") {
+      job.onFrame({ index: data.index, time: data.time, blob: data.blob });
+      return;
+    }
+    pendingFrames.delete(data.id);
+    if (data.type === "frames-done") job.resolve(data.skipped);
+    else if (data.type === "frames-cancelled") job.reject(new DOMException("Frames cancelled", "AbortError"));
+    else job.reject(data.message === "busy" ? new EngineBusyError("The engine is busy") : new Error(data.message));
+    return;
+  }
+
   if (data.type === "ready") {
+    engineMode = data.mode ?? "single";
+    engineLoad?.succeeded(engineMode);
+    engineLoad = null;
     workerReadyResolve?.();
     workerReadyResolve = null;
     workerReadyReject = null;
@@ -101,21 +265,33 @@ function handleWorkerMessage(event: MessageEvent<WorkerResponse>) {
     return;
   }
 
+  if (data.type === "heartbeat") {
+    pendingActivity?.();
+    return;
+  }
+
   if (data.type === "progress") {
+    pendingActivity?.(data.outputSeconds);
     pendingProgress?.(data.percent);
     return;
   }
 
   if (data.type === "result") {
     if (pendingExport?.id !== data.id) return;
-    const blob = new Blob([data.data], { type: data.mimeType });
+    const blob = data.blob ?? new Blob([data.data ?? new ArrayBuffer(0)], { type: data.mimeType });
+    const blobUrl = URL.createObjectURL(blob);
     pendingExport.resolve({
-      blobUrl: URL.createObjectURL(blob),
+      blobUrl,
       blob,
       size: data.size,
       width: data.width,
       height: data.height,
       format: data.format,
+      // Dispose method allows cleanup of blob URLs to prevent memory leaks
+      // Call this when the exported video is no longer needed by the application
+      dispose: () => {
+        URL.revokeObjectURL(blobUrl);
+      },
     });
     pendingExport = null;
     pendingProgress = null;
@@ -130,10 +306,14 @@ function handleWorkerMessage(event: MessageEvent<WorkerResponse>) {
       return;
     }
 
-    workerReadyReject?.(new FFmpegLoadError(data.message));
-    workerReady = null;
-    workerReadyResolve = null;
-    workerReadyReject = null;
+    // An error without a matching id means the worker itself failed. Settle
+    // whatever is waiting on it — an export left pending here used to keep
+    // the UI on "Exporting" forever.
+    const error = new FFmpegLoadError(data.message);
+    if (workerReadyReject) engineLoad?.failed(error);
+    engineLoad = null;
+    workerReadyReject?.(error);
+    pendingExport?.reject(error);
     resetWorker();
     return;
   }
@@ -170,13 +350,21 @@ export async function loadFFmpeg(
 
   // 2. Use the captured flag to securely trigger the worker's internal load phase
   if (isFirstLoad) {
-    ffmpegWorker!.postMessage({ type: "load" });
+    const isolated = typeof crossOriginIsolated !== "undefined" && crossOriginIsolated;
+    engineLoad = startEngineLoad(
+      isolated && !preferSingleThread ? "multi" : "single",
+      !isolated ? "not_isolated" : preferSingleThread ? "after_stall" : null
+    );
+    ffmpegWorker!.postMessage({ type: "load", singleThread: preferSingleThread });
   }
 
-  pendingProgress = onProgress ?? null;
+  pendingProgress = dedupeProgress(onProgress) ?? null;
 
+  // A load can't be interrupted inside the worker, so cancelling one
+  // discards the worker; the next attempt starts a fresh one (the core files
+  // come back from the HTTP cache).
   if (signal?.aborted) {
-    ffmpegWorker?.postMessage({ type: "cancel" });
+    terminateFFmpeg();
     throw new DOMException("Aborted", "AbortError");
   }
 
@@ -185,15 +373,17 @@ export async function loadFFmpeg(
   };
 
   const onAbort = () => {
-    ffmpegWorker?.postMessage({ type: "cancel" });
-    workerReadyReject?.(new DOMException("Aborted", "AbortError"));
+    terminateFFmpeg();
     cleanup();
   };
 
   signal?.addEventListener("abort", onAbort, { once: true });
 
   try {
+    // ffmpeg_load_success / ffmpeg_load_failure are reported once per worker
+    // by handleWorkerMessage, however many callers wait on the same load.
     await workerReady;
+    if (isFirstLoad) trackTiming("ffmpeg_ready");
   } finally {
     cleanup();
   }
@@ -205,43 +395,84 @@ function cancelPendingExport(reason?: unknown) {
     pendingExport = null;
   }
   pendingProgress = null;
+  pendingActivity = null;
 }
 
+/**
+ * Exports `file` with `recipe`. If the multi-threaded engine stalls, the same
+ * export (same file and edits) is retried once on the single-threaded engine,
+ * and `onEngineFallback` is told why before the retry starts.
+ */
 export async function exportVideo(
   file: File,
   recipe: EditRecipe,
   onProgress: (percent: number) => void,
   signal?: AbortSignal,
   musicOptions?: BackgroundMusicOptions,
-  overlayOptions?: ImageOverlayOptions
+  overlayOptions?: ImageOverlayOptions,
+  knownDuration?: number,
+  onEngineFallback?: (reason: StallReason) => void
 ): Promise<ExportResult> {
-  await loadFFmpeg(signal, onProgress);
+  try {
+    return await exportOnce(file, recipe, onProgress, signal, musicOptions, overlayOptions, knownDuration);
+  } catch (err) {
+    if (!(err instanceof ExportStalledError) || err.mode !== "multi" || signal?.aborted) throw err;
+    // The stall set preferSingleThread, so this loads the single-threaded core.
+    // The worker reads the File itself, so the retry just sends it again.
+    onEngineFallback?.(err.reason);
+    onProgress(0);
+    return exportOnce(file, recipe, onProgress, signal, musicOptions, overlayOptions, knownDuration);
+  }
+}
+
+async function exportOnce(
+  file: File,
+  recipe: EditRecipe,
+  onProgress: (percent: number) => void,
+  signal?: AbortSignal,
+  musicOptions?: BackgroundMusicOptions,
+  overlayOptions?: ImageOverlayOptions,
+  /** Duration already read by the editor; skips a second metadata load. */
+  knownDuration?: number
+): Promise<ExportResult> {
+  await loadFFmpeg(signal);
 
   if (!ffmpegWorker) {
     throw new Error("FFmpeg worker is not available.");
   }
 
+  if (file.size > MAX_FILE_SIZE) {
+    throw new Error(`Video file exceeds maximum size of ${MAX_FILE_SIZE / (1024 * 1024 * 1024)}GB`);
+  }
+
   const sessionId = buildSessionId();
-  const arrayBuffer = await file.arrayBuffer();
   const filePayload: SerializedFile = {
     name: file.name,
     type: file.type || "video/mp4",
-    data: arrayBuffer,
+    blob: file,
   };
+
+  if (musicOptions?.file && musicOptions.file.size > MAX_FILE_SIZE) {
+    throw new Error(`Music file exceeds maximum size of ${MAX_FILE_SIZE / (1024 * 1024 * 1024)}GB`);
+  }
 
   const musicFilePayload = musicOptions?.file
     ? {
         name: musicOptions.file.name,
         type: musicOptions.file.type || "audio/mpeg",
-        data: await musicOptions.file.arrayBuffer(),
+        blob: musicOptions.file,
       }
     : undefined;
+
+  if (overlayOptions?.file && overlayOptions.file.size > MAX_FILE_SIZE) {
+    throw new Error(`Overlay file exceeds maximum size of ${MAX_FILE_SIZE / (1024 * 1024 * 1024)}GB`);
+  }
 
   const overlayFilePayload = overlayOptions?.file
     ? {
         name: overlayOptions.file.name,
         type: overlayOptions.file.type || "image/png",
-        data: await overlayOptions.file.arrayBuffer(),
+        blob: overlayOptions.file,
       }
     : undefined;
 
@@ -252,7 +483,40 @@ export async function exportVideo(
     ? { ...overlayOptions, file: null }
     : undefined;
 
-  pendingProgress = onProgress;
+  const videoDuration = isUsableDuration(knownDuration) ? knownDuration : await getVideoDuration(file);
+  return runEngineJob(
+    {
+      type: "export",
+      id: sessionId,
+      file: filePayload,
+      recipe,
+      videoDuration,
+      musicFile: musicFilePayload,
+      musicOptions: sanitizedMusicOptions,
+      overlayFile: overlayFilePayload,
+      overlayOptions: sanitizedOverlayOptions,
+    } satisfies WorkerExportRequest,
+    expectedOutputSeconds(recipe, videoDuration),
+    onProgress,
+    signal
+  );
+}
+
+/**
+ * Sends one export-like job (an export or a join) to the worker and waits
+ * for its result, with cancel and the stall watchdog: a job that stops
+ * reporting, stops advancing or runs far past `expectedSeconds` is stopped
+ * with an ExportStalledError and the worker discarded.
+ */
+async function runEngineJob(
+  message: WorkerExportRequest | WorkerJoinRequest,
+  expectedSeconds: number | null,
+  onProgress: (percent: number) => void,
+  signal?: AbortSignal
+): Promise<ExportResult> {
+  if (!ffmpegWorker) throw new Error("FFmpeg worker is not available.");
+  const sessionId = message.id;
+  pendingProgress = dedupeProgress(onProgress) ?? null;
 
   const exportPromise = new Promise<ExportResult>((resolve, reject) => {
     pendingExport = { id: sessionId, resolve, reject };
@@ -270,42 +534,113 @@ export async function exportVideo(
   };
   signal?.addEventListener("abort", onAbort, { once: true });
 
-  const transfers: Transferable[] = [arrayBuffer];
-  if (musicFilePayload) transfers.push(musicFilePayload.data);
-  if (overlayFilePayload) transfers.push(overlayFilePayload.data);
+  const mode = engineMode ?? "single";
+  let lastActivity = Date.now();
+  let lastAdvance = Date.now();
+  let encodedSeconds = -1;
+  let overrun = false;
+  pendingActivity = (outputSeconds) => {
+    const now = Date.now();
+    lastActivity = now;
+    if (outputSeconds === undefined || outputSeconds === encodedSeconds) return;
+    // Any change counts: the GIF export restarts its clock for the second pass.
+    encodedSeconds = outputSeconds;
+    lastAdvance = now;
+    if (expectedSeconds !== null && outputSeconds > overrunLimitSeconds(expectedSeconds)) overrun = true;
+  };
+  const watchdog = setInterval(() => {
+    const now = Date.now();
+    const reason: StallReason | null = overrun
+      ? "overrun"
+      : now - lastActivity >= STALL_TIMEOUT_MS
+        ? "no_activity"
+        : // Only once the worker reports encoded time; without it, activity is all we know.
+          encodedSeconds >= 0 && now - lastAdvance >= NO_PROGRESS_TIMEOUT_MS
+          ? "no_progress"
+          : null;
+    if (!reason) return;
+    clearInterval(watchdog);
+    if (mode === "multi") preferSingleThread = true;
+    cancelPendingExport(new ExportStalledError(mode, reason));
+    // A wedged worker can't be told to stop; discard it (this also frees its
+    // memory, including the files in FFmpeg's virtual filesystem).
+    resetWorker();
+  }, 5_000);
 
-  ffmpegWorker.postMessage(
-    {
-      type: "export",
-      id: sessionId,
-      file: filePayload,
-      recipe,
-      videoDuration: await getVideoDuration(file),
-      musicFile: musicFilePayload,
-      musicOptions: sanitizedMusicOptions,
-      overlayFile: overlayFilePayload,
-      overlayOptions: sanitizedOverlayOptions,
-    } as WorkerExportRequest,
-    transfers
-  );
+  ffmpegWorker.postMessage(message);
 
   try {
     return await exportPromise;
   } finally {
+    clearInterval(watchdog);
+    pendingActivity = null;
     signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+/** A clip to join, with the length the editor read for it (0 when unknown). */
+export interface JoinClipSource {
+  file: File;
+  duration: number;
+}
+
+/**
+ * Joins `clips` end to end into one MP4 at `width` × `height` (the first
+ * clip's size), in the worker. Like an export, it can be cancelled, and a
+ * stall on the multi-threaded engine retries once on the single-threaded one.
+ */
+export async function joinClips(
+  clips: JoinClipSource[],
+  width: number,
+  height: number,
+  onProgress: (percent: number) => void,
+  signal?: AbortSignal,
+  onEngineFallback?: (reason: StallReason) => void
+): Promise<ExportResult> {
+  const once = async () => {
+    await loadFFmpeg(signal);
+    const message: WorkerJoinRequest = {
+      type: "join",
+      id: buildSessionId(),
+      clips: clips.map(({ file, duration }) => ({ file, duration: isUsableDuration(duration) ? duration : 0 })),
+      width,
+      height,
+    };
+    const total = message.clips.every((clip) => clip.duration > 0)
+      ? message.clips.reduce((sum, clip) => sum + clip.duration, 0)
+      : null;
+    return runEngineJob(message, total, onProgress, signal);
+  };
+  try {
+    return await once();
+  } catch (err) {
+    if (!(err instanceof ExportStalledError) || err.mode !== "multi" || signal?.aborted) throw err;
+    onEngineFallback?.(err.reason);
+    onProgress(0);
+    return once();
   }
 }
 
 async function getVideoDuration(file: File): Promise<number> {
   return new Promise((resolve) => {
     const video = document.createElement("video");
+    const url = URL.createObjectURL(file);
+    const finish = (value: number) => {
+      clearTimeout(timer);
+      URL.revokeObjectURL(url);
+      video.removeAttribute("src");
+      resolve(Number.isFinite(value) ? value : 0);
+    };
+    // 0 makes the worker omit -t, so a stalled metadata read degrades safely.
+    const timer = setTimeout(() => finish(0), 5000);
     video.preload = "metadata";
     video.onloadedmetadata = () => {
-      URL.revokeObjectURL(video.src);
-      resolve(video.duration);
+      clearTimeout(timer);
+      // Live-recorded files need a seek before the browser knows their length.
+      void resolveDuration(video).then(finish);
     };
-    video.onerror = () => resolve(0);
-    video.src = URL.createObjectURL(file);
+    video.onerror = () => finish(0);
+    video.src = url;
   });
 }
 
@@ -314,258 +649,92 @@ export function terminateFFmpeg() {
     ffmpegWorker.postMessage({ type: "terminate" });
     ffmpegWorker.terminate();
   }
+  // Settle a load that is still in flight so its caller never hangs.
+  workerReadyReject?.(new DOMException("Export cancelled", "AbortError"));
   cancelPendingExport(new DOMException("Export cancelled", "AbortError"));
   resetWorker();
+}
+
+/** Test/diagnostic helper: whether a worker or export is currently held. */
+export function getFFmpegClientState() {
+  return {
+    hasWorker: ffmpegWorker !== null,
+    hasPendingExport: pendingExport !== null,
+    hasPendingProgress: pendingProgress !== null,
+  };
+}
+
+/**
+ * Makes small JPEG frames of `file` at `times` with FFmpeg, in the worker,
+ * reporting each as it is ready. Loads the engine if needed. Rejects with an
+ * AbortError if `signal` aborts or an export takes the engine, and with
+ * EngineBusyError if an export is running. Resolves with the number of times
+ * that couldn't be captured.
+ */
+export async function extractFrames(
+  file: File,
+  times: number[],
+  width: number,
+  onFrame: (frame: TimelineFrame) => void,
+  signal?: AbortSignal
+): Promise<number> {
+  // Not loadFFmpeg(signal): cancelling a load discards the worker, and an
+  // export or join that starts meanwhile (which is what pauses the frames)
+  // waits on that same load. Let it finish and stop afterwards.
+  await loadFFmpeg();
+  if (!ffmpegWorker) throw new Error("FFmpeg worker is not available.");
+  if (signal?.aborted) throw new DOMException("Frames cancelled", "AbortError");
+  if (pendingExport) throw new EngineBusyError("The engine is busy");
+  const id = buildSessionId();
+  const worker = ffmpegWorker;
+  const done = new Promise<number>((resolve, reject) => {
+    pendingFrames.set(id, { onFrame, resolve, reject });
+  });
+  const onAbort = () => worker.postMessage({ type: "cancel-frames", id });
+  signal?.addEventListener("abort", onAbort, { once: true });
+  worker.postMessage({ type: "frames", id, file, times, width });
+  try {
+    return await done;
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+/** The loaded core ("multi" | "single"), or null before the engine is ready. */
+export function getEngineMode(): EngineMode | null {
+  return engineMode;
+}
+
+/** Test helper: forget the single-thread preference set by a stall. */
+export function resetEnginePreferenceForTests() {
+  preferSingleThread = false;
 }
 
 function buildSessionId(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
     return crypto.randomUUID();
   }
-  return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-}
 
-export function buildVideoFilter(recipe: EditRecipe, targetW: number, targetH: number): string {
-  const filters: string[] = [];
-
-  if (recipe.trimStart > 0 || recipe.trimEnd !== null) {
-    const end = recipe.trimEnd !== null ? recipe.trimEnd : 999999;
-    filters.push(`trim=start=${recipe.trimStart}:end=${end}`);
-  }
-
-  if (recipe.stabilization) {
-    filters.push("deshake");
-  }
-
-  if (recipe.rotate === 90) {
-    filters.push("transpose=1");
-  } else if (recipe.rotate === 180) {
-    filters.push("transpose=1,transpose=1");
-  } else if (recipe.rotate === 270) {
-    filters.push("transpose=2");
-  }
-
-  if (recipe.framing === "fit") {
-    filters.push(
-      `scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease`,
-      `pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2:color=black`
-    );
-  } else {
-    filters.push(
-      `scale=${targetW}:${targetH}:force_original_aspect_ratio=increase`,
-      `crop=${targetW}:${targetH}`
-    );
-  }
-
-  // Normalize timestamps only when needed — trim or speed change both
-  // require a clean 0-based timeline to produce correct output duration.
-  if (recipe.trimStart > 0 || recipe.trimEnd !== null || recipe.speed !== 1) {
-    filters.push("setpts=PTS-STARTPTS");
-  }
-
-  if (recipe.speed !== 1) {
-    const pts = (1 / recipe.speed).toFixed(4);
-    filters.push(`setpts=${pts}*PTS`);
-  }
-
-  if (recipe.denoise) {
-    filters.push("hqdn3d=1.5:1.5:6:6");
-  }
-
-  const needsEq =
-    recipe.brightness !== 0 ||
-    recipe.contrast !== 1 ||
-    recipe.saturation !== 1;
-
-  if (needsEq) {
-    filters.push(
-      `eq=brightness=${recipe.brightness}:contrast=${recipe.contrast}:saturation=${recipe.saturation}`
-    );
-  }
-
-  // Add text overlays
-  const textOverlays = recipe.textOverlays || [];
-  textOverlays.forEach((overlay) => {
-    filters.push(buildTextFilter(overlay, targetW, targetH));
-  });
-
-  return filters.join(",");
-}
-
-export function buildAudioFilter(speed: number, normalizeAudio: boolean): string {
-  if (speed <= 0) return "";
-  const filters: string[] = [];
-
-  let remaining = speed;
-  while (remaining < 0.5) {
-    filters.push("atempo=0.5");
-    remaining /= 0.5;
-  }
-
-  while (remaining > 2.0) {
-    filters.push("atempo=2.0");
-    remaining /= 2.0;
-  }
-
-  if (Math.abs(remaining - 1.0) > 0.001) {
-    filters.push(`atempo=${Number(remaining.toFixed(4))}`);
-  }
-
-  if (normalizeAudio) filters.push("loudnorm=I=-14:TP=-1.5:LRA=11");
-
-  return filters.join(",");
-}
-
-function buildAudioTrimFilter(recipe: EditRecipe): string {
-  if (recipe.trimStart === 0 && recipe.trimEnd === null) return "";
-  const end = recipe.trimEnd !== null ? recipe.trimEnd : 999999;
-  return `atrim=start=${recipe.trimStart}:end=${end},asetpts=PTS-STARTPTS`;
-}
-
-function buildArguments(
-  recipe: EditRecipe,
-  format: "mp4" | "webm" | "mkv" | "gif",
-  outputName: string,
-  inputName: string,
-  targetW: number,
-  targetH: number,
-  hasMusicTrack: boolean,
-  musicInputName: string,
-  musicOptions: BackgroundMusicOptions | undefined,
-  hasOverlay: boolean,
-  overlayInputName: string,
-  overlayOptions: ImageOverlayOptions | undefined,
-  hasOriginalAudio: boolean,
-  videoDuration: number
-): string[] {
-  const vf = buildVideoFilter(recipe, targetW, targetH);
-  const audioTrim = hasOriginalAudio ? buildAudioTrimFilter(recipe) : "";
-  const audioSpeed = hasOriginalAudio ? buildAudioFilter(recipe.speed, recipe.normalizeAudio ?? false) : "";
-  const afParts = [audioTrim, audioSpeed].filter(Boolean);
-  const af = afParts.join(",");
-
-  const musicIdx = 1;
-  const overlayIdx = hasMusicTrack ? 2 : 1;
-
-  const args: string[] = [];
-  args.push("-i", inputName);
-  if (hasMusicTrack) {
-    if (musicOptions!.loopMusic) args.push("-stream_loop", "-1");
-    args.push("-i", musicInputName);
-  }
-  if (hasOverlay) {
-    args.push("-i", overlayInputName);
-  }
-
-  const needsFilterComplex = hasOverlay || hasMusicTrack;
-  const shouldKeepAudio = recipe.keepAudio && (hasOriginalAudio || hasMusicTrack);
-
-  if (needsFilterComplex) {
-    const filterParts: string[] = [];
-    let videoOut = "[0:v]";
-
-    if (vf) {
-      filterParts.push(`[0:v]${vf}[vbase]`);
-      videoOut = "[vbase]";
-    }
-
-if (hasOverlay) {
-  const scaledW = overlayOptions!.size;
-  const alpha = (overlayOptions!.opacity / 100).toFixed(2);
-  const posMap: Record<string, string> = {
-    "top-left":     "20:20",
-    "top-right":    "main_w-w-20:20",
-    "bottom-left":  "20:main_h-h-20",
-    "bottom-right": "main_w-w-20:main_h-h-20",
-  };
-
-interface PositionCoords {
-    x: number;
-    y: number;
-  }
-
-  const pos = typeof overlayOptions?.position === "string"
-    ? (posMap[overlayOptions.position] ?? "main_w-w-20:main_h-h-20")
-    : overlayOptions?.position
-    ? `(main_w)*${(overlayOptions.position as PositionCoords).x}/100:(main_h)*${(overlayOptions.position as PositionCoords).y}/100`
-    : "main_w-w-20:main_h-h-20";
-
-  filterParts.push(`[${overlayIdx}:v]scale=${scaledW}:-2,format=rgba,colorchannelmixer=aa=${alpha}[logo]`);
-  filterParts.push(`${videoOut}[logo]overlay=${pos}[vout]`);
-  videoOut = "[vout]";
-}
-
-    let audioOut = "";
-    if (shouldKeepAudio) {
-      if (hasMusicTrack) {
-        const musicVol = (musicOptions!.musicVolume / 100).toFixed(2);
-        if (hasOriginalAudio) {
-          const origVol  = (musicOptions!.originalAudioVolume / 100).toFixed(2);
-          const origChain = afParts.length > 0
-            ? `[0:a]${afParts.join(",")},volume=${origVol}[orig]`
-            : `[0:a]volume=${origVol}[orig]`;
-          filterParts.push(origChain);
-          filterParts.push(`[${musicIdx}:a]volume=${musicVol}[music]`);
-          filterParts.push(`[orig][music]amix=inputs=2:duration=first:dropout_transition=0[aout]`);
-          audioOut = "[aout]";
-        } else {
-          filterParts.push(`[${musicIdx}:a]volume=${musicVol}[aout]`);
-          audioOut = "[aout]";
-        }
-      } else if (hasOriginalAudio && af) {
-        filterParts.push(`[0:a]${af}[aout]`);
-        audioOut = "[aout]";
-      }
-    }
-
-    if (filterParts.length > 0) {
-      args.push("-filter_complex", filterParts.join(";"));
-    }
-    args.push("-map", videoOut === "[0:v]" ? "0:v" : videoOut);
-
-    if (!shouldKeepAudio) {
-      args.push("-an");
-    } else if (audioOut) {
-      args.push("-map", audioOut);
-    } else if (hasOriginalAudio) {
-      args.push("-map", "0:a");
-    }
-  } else {
-    if (vf) args.push("-vf", vf);
-    if (!shouldKeepAudio) {
-      args.push("-an");
-    } else if (af && hasOriginalAudio) {
-      args.push("-af", af);
+  // Fallback: use crypto.getRandomValues for cryptographically secure random bytes
+  // converted to hex string, ensuring uniqueness even in concurrent scenarios
+  if (typeof crypto !== "undefined" && "getRandomValues" in crypto) {
+    try {
+      const randomBytes = new Uint8Array(16);
+      (crypto as Crypto).getRandomValues(randomBytes);
+      return Array.from(randomBytes)
+        .map(byte => byte.toString(16).padStart(2, '0'))
+        .join('');
+    } catch {
+      // Silently fall through to next fallback if getRandomValues fails
     }
   }
 
-  if (format === "webm") {
-    args.push(
-      "-c:v", "libvpx-vp9",
-      "-b:v", "0",
-      "-crf", String(recipe.quality),
-      "-cpu-used", "4",
-      "-deadline", "realtime"
-    );
-    if (shouldKeepAudio) args.push("-c:a", "libopus");
-  } else if (format === "mkv") {
-    args.push("-c:v", "libx264", "-crf", String(recipe.quality), "-preset", "ultrafast");
-    if (shouldKeepAudio) args.push("-c:a", "aac", "-b:a", "128k");
-  } else {
-    args.push("-c:v", "libx264", "-crf", String(recipe.quality), "-preset", "ultrafast", "-movflags", "+faststart");
-    if (shouldKeepAudio) args.push("-c:a", "aac", "-b:a", "128k");
-  }
-
-  // Add explicit output duration when speed != 1 to prevent slight duration
-  // overshoot caused by encoder/filter pipeline frame flush at stream end.
-  if (recipe.speed !== 1) {
-    const sourceDuration = (recipe.trimEnd ?? videoDuration) - recipe.trimStart;
-    const outputDuration = sourceDuration / recipe.speed;
-    args.push("-t", outputDuration.toFixed(6));
-  }
-
-  args.push(outputName);
-  return args;
+  // Final fallback: if crypto methods are unavailable,
+  // use a combination of timestamp and high-precision counter to reduce collisions
+  const timestamp = Date.now().toString(36);
+  const randomPart = Math.random().toString(36).substring(2, 15);
+  const counterPart = (Math.random() * 10000000).toString(36);
+  return `${timestamp}-${randomPart}${counterPart}`;
 }
 
 export function formatBytes(bytes: number): string {

@@ -1,9 +1,8 @@
 "use client";
 
 import { EditRecipe } from "@/lib/types";
-import { RotateCw } from "lucide-react";
-import BaseButton from "./ui/BaseButton";
 import { cn } from "@/lib/utils";
+import { RotateCw } from "lucide-react";
 
 interface Props {
   recipe: EditRecipe;
@@ -18,18 +17,22 @@ export default function RotateControl({ recipe, onChange }: Props) {
       {ROTATIONS.map((deg) => {
         const active = recipe.rotate === deg;
         return (
-          <BaseButton
+          <button
             type="button"
             key={deg}
             onClick={() => onChange({ rotate: deg })}
-            aria-label={`Rotate video to ${deg} degrees`}
+            aria-label={`${deg}° rotation`}
             aria-pressed={active}
-            active={active}
-            className="flex-1 flex flex-col items-center gap-1.5 py-3"
+            className="choice tabular flex min-h-[44px] min-w-[44px] flex-1 flex-col items-center gap-1 px-3 py-2.5"
           >
-            <RotateCw size={15} aria-hidden="true" style={{ transform: `rotate(${deg}deg)`, transformOrigin: 'center' }} className="transition-transform" />
-            {deg}
-          </BaseButton>
+            <RotateCw
+              size={15}
+              aria-hidden="true"
+              style={{ transform: `rotate(${deg}deg)`, transformOrigin: "center" }}
+              className={cn(active ? "text-[var(--selected)]" : "text-[var(--muted)]")}
+            />
+            {deg}°
+          </button>
         );
       })}
     </div>

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, useCallback } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
 import { createPortal } from "react-dom";
 
 const TOUR_KEY = "reframe_onboarding_complete";
@@ -54,15 +54,19 @@ interface Rect {
   height: number;
 }
 
+const DEFAULT_TOOLTIP_WIDTH = 320;
+const DEFAULT_TOOLTIP_HEIGHT = 140;
+
+// Takes plain dimensions rather than reading a ref itself, so it stays a
+// pure function callable during render (initial/fallback size) and from
+// useLayoutEffect (actual measured size) alike — reading ref.current
+// directly during render isn't safe (react-hooks/refs).
 function getTooltipStyle(
   rect: Rect,
   position: TourStep["position"],
-  tooltipRef: React.RefObject<HTMLDivElement | null>,
+  tw: number,
+  th: number,
 ): React.CSSProperties {
-  const tooltip = tooltipRef.current;
-  const tw = tooltip?.offsetWidth ?? 320;
-  const th = tooltip?.offsetHeight ?? 140;
-
   const sr = {
     top: rect.top - PADDING,
     left: rect.left - PADDING,
@@ -138,10 +142,11 @@ function Spotlight({ rect }: SpotlightProps) {
         y={r.top}
         width={r.width}
         height={r.height}
-        rx={8}
+        rx={4}
         fill="none"
-        stroke="rgba(99,102,241,0.8)"
-        strokeWidth={2}
+        stroke="var(--ivory)"
+        strokeOpacity={0.85}
+        strokeWidth={1.5}
       />
     </svg>
   );
@@ -166,7 +171,25 @@ function Tooltip({
   onSkip,
   tooltipRef,
 }: TooltipProps) {
-  const style = getTooltipStyle(rect, step.position, tooltipRef);
+  const [style, setStyle] = useState<React.CSSProperties>(() =>
+    getTooltipStyle(rect, step.position, DEFAULT_TOOLTIP_WIDTH, DEFAULT_TOOLTIP_HEIGHT),
+  );
+
+  // Re-measure the tooltip's actual rendered size after paint (ref reads
+  // belong in an effect, not render) so positioning uses real dimensions
+  // instead of the DEFAULT_TOOLTIP_* fallback used for the first render.
+  useLayoutEffect(() => {
+    const tooltip = tooltipRef.current;
+    setStyle(
+      getTooltipStyle(
+        rect,
+        step.position,
+        tooltip?.offsetWidth ?? DEFAULT_TOOLTIP_WIDTH,
+        tooltip?.offsetHeight ?? DEFAULT_TOOLTIP_HEIGHT,
+      ),
+    );
+  }, [rect, step.position, tooltipRef]);
+
   const isLast = stepIndex === totalSteps - 1;
 
   return (
@@ -175,29 +198,28 @@ function Tooltip({
       role="dialog"
       aria-modal="true"
       aria-label={`Onboarding step ${stepIndex + 1} of ${totalSteps}: ${step.title}`}
-      className="fixed z-[9999] w-80 rounded-xl shadow-2xl border
+      className="enter fixed z-[9999] w-80 rounded-panel shadow-[var(--shadow-overlay)] border
         bg-[var(--surface)]
         border-[var(--border)]
-        text-[var(--text)]
-        transition-all duration-200"
+        text-[var(--text)]"
       style={{ ...style }}
       tabIndex={-1}
     >
       {/* Progress bar */}
-      <div className="h-1 rounded-t-xl overflow-hidden bg-[var(--border)]">
+      <div className="h-[3px] rounded-t-panel overflow-hidden bg-[var(--border)]">
         <div
-          className="h-full bg-indigo-500 transition-all duration-300"
+          className="h-full bg-[var(--text)]"
           style={{ width: `${((stepIndex + 1) / totalSteps) * 100}%` }}
         />
       </div>
 
       <div className="p-5">
         {/* Step counter */}
-        <p className="text-xs font-semibold tracking-widest uppercase text-indigo-500 mb-1">
-          Step {stepIndex + 1} of {totalSteps}
+        <p className="marker mb-2">
+          ({stepIndex + 1} of {totalSteps})
         </p>
 
-        <h2 className="text-base font-semibold mb-1">{step.title}</h2>
+        <h2 className="serif text-2xl leading-tight mb-2">{step.title}</h2>
         <p className="text-sm text-[var(--muted)] leading-relaxed mb-4">
           {step.description}
         </p>
@@ -205,7 +227,7 @@ function Tooltip({
         <div className="flex items-center justify-between gap-3">
           <button
             onClick={onSkip}
-            className="text-xs text-[var(--muted)] hover:text-[var(--text)] transition-colors underline underline-offset-2"
+            className="link text-xs text-[var(--muted)] hover:text-[var(--text)]"
           >
             Skip tour
           </button>
@@ -214,12 +236,9 @@ function Tooltip({
             ref={(el) => {
               el?.focus();
             }}
-            className="px-4 py-2 rounded-lg text-sm font-medium
-              bg-indigo-600 hover:bg-indigo-500 active:bg-indigo-700
-              text-white transition-colors focus-visible:outline focus-visible:outline-2
-              focus-visible:outline-offset-2 focus-visible:outline-indigo-500"
+            className="btn btn-solid btn-sm"
           >
-            {isLast ? "Done" : "Next →"}
+            {isLast ? "Done" : "Next"}
           </button>
         </div>
       </div>
@@ -288,6 +307,9 @@ export default function OnboardingTour() {
       return;
     }
     if (!currentStep) {
+      // dismiss() also persists to localStorage, a real side effect beyond
+      // just state, so this branch belongs inside the effect.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       dismiss();
       return;
     }
@@ -361,6 +383,16 @@ export default function OnboardingTour() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [visible, stepIndex, dismiss]);
+
+  // Lock body scroll when tour is active
+  useEffect(() => {
+    if (!visible) return;
+    const originalOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = originalOverflow;
+    };
+  }, [visible]);
 
   if (!visible || !targetRect || !currentStep) return null;
 

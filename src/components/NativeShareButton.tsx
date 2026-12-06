@@ -36,7 +36,10 @@ export function NativeShareButton({
     const dummyTestFile = new File([new Uint8Array([0])], 'test.mp4', { type: 'video/mp4' });
 
     // 3. Optimize Mount Lifecycle: Verify EXACTLY ONCE on component mount.
+    // Genuinely needs an effect: navigator.canShare is a browser-only API,
+    // unavailable during SSR/render, so it can't be computed as derived state.
     if (navigator.canShare && navigator.canShare({ files: [dummyTestFile] })) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setIsSupported(true);
     }
   }, []); // Empty dependency array ensures this runs only once
@@ -79,10 +82,10 @@ export function NativeShareButton({
       disabled={isSharing}
       type="button"
       aria-label="Share video"
-      className={`inline-flex items-center justify-center px-4 py-2 text-sm font-medium text-white transition-colors duration-200 bg-blue-600 rounded-md shadow-sm hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 focus:ring-offset-gray-900 disabled:opacity-50 disabled:cursor-not-allowed ${className}`}
+      className={className || "btn btn-secondary"}
     >
       <svg
-        className="w-5 h-5 mr-2 -ml-1"
+        className="h-4 w-4"
         fill="none"
         stroke="currentColor"
         viewBox="0 0 24 24"
@@ -96,7 +99,7 @@ export function NativeShareButton({
           d="M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z"
         />
       </svg>
-      {isSharing ? 'Sharing...' : 'Share Video'}
+      {isSharing ? 'Sharing...' : 'Share'}
     </button>
   );
 }
